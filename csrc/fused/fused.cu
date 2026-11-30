@@ -19,10 +19,24 @@
 #include "../dispatch_utils.h"
 #include "../utils.cuh"
 #include "../reduction_utils.cuh"
+
+#if !defined(USE_ROCM)
 #include "../numeric_conversion.cuh"
 #include "../cp_async.cuh"
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
+
+#else
+#include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_fp8.h>
+#include <hip/hip_bfloat16.h>
+#include <ATen/hip/HIPContext.h>
+#include <torch/serialize.h>
+#include <torch/serialize/tensor.h>
+#include <ATen/ATen.h>
+#include <ATen/Functions.h>
+#endif
 
 enum class QuantType
 {
@@ -30,6 +44,7 @@ enum class QuantType
   kInt4,
 };
 
+#if !defined(USE_ROCM)
 template <typename T>
 __device__ __forceinline__ float convert_to_float(T val)
 {
@@ -60,6 +75,94 @@ __device__ __forceinline__ T convert_from_float(float val)
   }
 }
 
+#else
+__device__ __forceinline__ float u32_as_f32(uint32_t u) {
+  union { uint32_t u; float f; } v{u}; return v.f;
+}
+
+__device__ __forceinline__ uint16_t bf16_bits(__hip_bfloat16 x) {
+  return *reinterpret_cast<const uint16_t*>(&x);
+}
+
+// ========== to-float ==========
+template <typename T>
+__device__ __forceinline__ float convert_to_float(T val);
+
+// __half → float
+template <>
+__device__ __forceinline__ float convert_to_float<__half>(__half v) {
+  return __half2float(v);
+}
+
+// __hip_bfloat16 → float
+template <>
+__device__ __forceinline__ float convert_to_float<__hip_bfloat16>(__hip_bfloat16 v) {
+  uint16_t hi = bf16_bits(v);
+  return u32_as_f32(uint32_t(hi) << 16);
+}
+
+// hip_bfloat16 → float
+template <>
+__device__ __forceinline__ float convert_to_float<hip_bfloat16>(hip_bfloat16 v) {
+  return convert_to_float(*reinterpret_cast<const __hip_bfloat16*>(&v));
+}
+
+template <typename T>
+__device__ __forceinline__ T convert_from_float(float val) {
+  static_assert(std::is_same<T, __half>::value ||
+                std::is_same<T, __hip_bfloat16>::value,
+                "Only __half and __hip_bfloat16 are supported (ROCm).");
+
+  if constexpr (std::is_same<T, __half>::value) {
+    // f32 -> fp16 (round-to-nearest)
+    return __float2half_rn(val);
+  } else {
+    // f32 -> bf16 (round-to-nearest)
+    return __float2bfloat16(val);
+  }
+}
+
+namespace detail {
+
+  struct vec16_t { float x, y, z, w; };
+
+  template <bool PadZero, typename T>
+  __device__ __forceinline__ void predicated_g2s_16B(T* smem_dst, const T* gmem_src, bool pred) {
+    if (pred) {
+      *reinterpret_cast<vec16_t*>(smem_dst) = *reinterpret_cast<const vec16_t*>(gmem_src);
+    } else if constexpr (PadZero) {
+      *reinterpret_cast<vec16_t*>(smem_dst) = vec16_t{0.f, 0.f, 0.f, 0.f};
+    }
+  }
+
+  __device__ __forceinline__ void store_8fp8(const uint32_t* __restrict__ fp8x4,
+                                           int8_t* __restrict__ out) {
+    *reinterpret_cast<uint2*>(out) = *reinterpret_cast<const uint2*>(fp8x4);
+  }
+
+  __device__ __forceinline__ void floatx4_to_e4m3x4(uint32_t* dest, float* s0, float* s1) {
+
+  #ifdef __ROCM_ARCH_GFX942
+    uint8_t b0 = __hip_cvt_float_to_fp8(s0[0], __HIP_SATFINITE, __HIP_E4M3_FNUZ);  
+    uint8_t b1 = __hip_cvt_float_to_fp8(s0[1], __HIP_SATFINITE, __HIP_E4M3_FNUZ);  
+    uint8_t b2 = __hip_cvt_float_to_fp8(s1[0], __HIP_SATFINITE, __HIP_E4M3_FNUZ);  
+    uint8_t b3 = __hip_cvt_float_to_fp8(s1[1], __HIP_SATFINITE, __HIP_E4M3_FNUZ);
+  #else
+    uint8_t b0 = __hip_cvt_float_to_fp8(s0[0], __HIP_SATFINITE, __HIP_E4M3);  
+    uint8_t b1 = __hip_cvt_float_to_fp8(s0[1], __HIP_SATFINITE, __HIP_E4M3);  
+    uint8_t b2 = __hip_cvt_float_to_fp8(s1[0], __HIP_SATFINITE, __HIP_E4M3);  
+    uint8_t b3 = __hip_cvt_float_to_fp8(s1[1], __HIP_SATFINITE, __HIP_E4M3);
+  #endif
+  
+
+    *dest = (uint32_t)b0 | ((uint32_t)b1 << 8) | ((uint32_t)b2 << 16) | ((uint32_t)b3 << 24);
+  }
+
+} // namespace detail
+
+#endif
+
+#if !defined(USE_ROCM)
 template <uint32_t head_dim, uint32_t BLOCK_SIZE, uint32_t num_pack_per_thread = 1, bool has_sm_scale = false, bool sub_mean = false, typename T>
 __global__ void QuantInt8Kernel(T *__restrict__ input, T *__restrict__ mean, int8_t *__restrict__ output, float *__restrict__ scale, float sm_scale, const uint32_t num_tokens, 
                             const uint32_t stride_bz_input, const uint32_t stride_seq_input, const uint32_t stride_h_input,
@@ -257,6 +360,7 @@ __global__ void SubMeanKernel(T *__restrict__ input, T *__restrict__ mean, half 
     }
   }
 }
+#endif
 
 template <uint32_t head_dim, uint32_t CTA_SIZE, bool pad_zero=false, typename T>
 __global__ void TransposePadPermuteKernel(T *__restrict__ input, T *__restrict__ output, const uint32_t num_tokens,
@@ -264,7 +368,11 @@ __global__ void TransposePadPermuteKernel(T *__restrict__ input, T *__restrict__
                             const uint32_t stride_bz_output, const uint32_t stride_d_output, const uint32_t stride_h_output)
 {
 
-  static_assert(std::is_same<T, half>::value || std::is_same<T, nv_bfloat16>::value, "Only half and bfloat16 are supported");
+// #if !defined(USE_ROCM)
+//   static_assert(std::is_same<T, half>::value || std::is_same<T, nv_bfloat16>::value, "Only half and bfloat16 are supported");
+// #else
+//   static_assert(std::is_same<T, half>::value || std::is_same<T, hip_bfloat16>::value, "Only half and bfloat16 are supported");
+// #endif
 
   constexpr uint32_t pack_size = 8; // float4 contains 8 half or 8 bfloat16
   uint32_t num_threads_per_token = head_dim / pack_size;
@@ -283,6 +391,7 @@ __global__ void TransposePadPermuteKernel(T *__restrict__ input, T *__restrict__
   __shared__ T shared_load[CTA_SIZE][head_dim];
   __shared__ T shared_store[head_dim][CTA_SIZE];
 
+#if !defined(USE_ROCM)
   // 0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15
   // permute on the seq dimension for fp8 mma
   uint32_t smem_load_row_base = ((thread_id / num_threads_per_token) / 16) * 16;
@@ -293,6 +402,14 @@ __global__ void TransposePadPermuteKernel(T *__restrict__ input, T *__restrict__
   cp_async::pred_load_128b<cp_async::PrefetchMode::kNoPrefetch, fill_mode>(shared_load[smem_load_row] + thread_id % num_threads_per_token * pack_size, input_ptr_base, thread_base_token < num_tokens);
   cp_async::commit_group();
   cp_async::wait_group<0>();
+#else
+  uint32_t smem_load_row = thread_id / num_threads_per_token;
+
+  detail::predicated_g2s_16B<pad_zero, T>(
+      &shared_load[smem_load_row][ (thread_id % num_threads_per_token) * pack_size ],
+      input_ptr_base,
+      thread_base_token < num_tokens);
+#endif
   __syncthreads();
 
   uint32_t smem_row_base = thread_id % CTA_SIZE;
@@ -308,7 +425,14 @@ __global__ void TransposePadPermuteKernel(T *__restrict__ input, T *__restrict__
 
   __syncthreads();
 
+#if !defined(USE_ROCM)
   *(float4*)(output_ptr_base) = *(float4*)(&shared_store[thread_id / num_threads_per_cta][thread_id % num_threads_per_cta * pack_size]);
+#else
+  *reinterpret_cast<detail::vec16_t*>(output_ptr_base) =
+          *reinterpret_cast<const detail::vec16_t*>(
+              &shared_store[ thread_id / num_threads_per_cta ]
+                          [ (thread_id % num_threads_per_cta) * pack_size ]);
+#endif
 }
 
 
@@ -319,7 +443,12 @@ __global__ void MeanScaleKernel(T *__restrict__ input, int8_t *__restrict__ outp
                             const uint32_t stride_bz_mean, const uint32_t stride_h_mean,
                             const uint32_t stride_bz_scale, const uint32_t stride_h_scale)
 {
-  static_assert(std::is_same<T, half>::value || std::is_same<T, __nv_bfloat16>::value, "Only half and bfloat16 are supported");
+
+// #if !defined(USE_ROCM)
+//   static_assert(std::is_same<T, half>::value || std::is_same<T, __nv_bfloat16>::value, "Only half and bfloat16 are supported");
+// #else
+//   static_assert(std::is_same<T, half>::value || std::is_same<T, hip_bfloat16>::value, "Only half and bfloat16 are supported");
+// #endif
 
   constexpr uint32_t pack_size = 8; // float4 contains 8 half or 8 bfloat16
 
@@ -417,14 +546,21 @@ __global__ void MeanScaleKernel(T *__restrict__ input, int8_t *__restrict__ outp
         x_val_float[j] *= recp_scale;
       }
     }
-
+#if !defined(USE_ROCM)
     floatx4_to_e4m3x4(x_val_fp8, x_val_float, x_val_float + 2);
     floatx4_to_e4m3x4(x_val_fp8 + 1, x_val_float + 4, x_val_float + 6);
 
     *(uint2*)(output_ptr_base + i * gmem_stride) = *(uint2*)(&x_val_fp8[0]);
+#else
+    detail::floatx4_to_e4m3x4(x_val_fp8, x_val_float, x_val_float + 2);
+    detail::floatx4_to_e4m3x4(x_val_fp8 + 1, x_val_float + 4, x_val_float + 6);
+
+    detail::store_8fp8(&x_val_fp8[0], output_ptr_base + i * gmem_stride);
+#endif
   }
 }
 
+#if !defined(USE_ROCM)
 void quant_per_block_int8_cuda(
                 torch::Tensor input,
                 torch::Tensor output,
@@ -861,6 +997,8 @@ void sub_mean_cuda(
   });
 }
 
+#endif
+
 void transpose_pad_permute_cuda(
                 torch::Tensor input,
                 torch::Tensor output,
@@ -1019,6 +1157,7 @@ void scale_fuse_quant_cuda(
   });
 }
 
+#if !defined(USE_ROCM)
 void mean_scale_fuse_quant_cuda(
                 torch::Tensor input,
                 torch::Tensor output,
@@ -1104,3 +1243,4 @@ void mean_scale_fuse_quant_cuda(
     );
   });
 }
+#endif

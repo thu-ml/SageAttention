@@ -16,6 +16,34 @@
 
 #pragma once
 #include "../utils.cuh"
+
+#if defined(USE_ROCM)
+enum class MaskMode {
+    kNone = 0,
+    kCausal = 1,
+};
+
+enum class DataType {
+    kHalf,
+    kInt8,
+    kInt4,
+    kE4M3,
+    kE5M2,
+};
+
+enum class QuantGranularity {
+    kPerTensor = 0,
+    kPerBlock = 1,
+    kPerWarp = 2,
+    kPerThread = 3,
+};
+
+enum class ComputeUnit {
+  kTensorCore,
+  kCudaCore,
+};
+#else
+
 #include <cuda_fp16.h>
 #include <cuda_pipeline_primitives.h>
 #include <torch/extension.h>
@@ -990,3 +1018,5 @@ __device__ __forceinline__ void compute_fp8_sv_inst_buf_fp16_accu(const smem_t<s
 //     }
 //   }
 }
+
+#endif
