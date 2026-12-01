@@ -14,7 +14,10 @@
  * limitations under the License.
  */
 
-#include <torch/extension.h>
+#include "../cuda_compat.h"
+
+#include <ATen/cuda/CUDAContext.h>
+#include <torch/types.h>
 
 #include "../dispatch_utils.h"
 #include "../utils.cuh"
@@ -280,7 +283,13 @@ __global__ void TransposePadPermuteKernel(T *__restrict__ input, T *__restrict__
   T *input_ptr_base = input + batch_id * stride_bz_input + head_id * stride_h_input + thread_base_token * stride_seq_input + thread_id % num_threads_per_token * pack_size;
   T* output_ptr_base = output + batch_id * stride_bz_output + head_id * stride_h_output + bx * CTA_SIZE + thread_id % num_threads_per_cta * pack_size + thread_id / num_threads_per_cta * stride_d_output;
 
-  __shared__ T shared_load[CTA_SIZE][head_dim];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+  // Offset consecutive rows by one vector to reduce bank conflicts during transpose.
+  constexpr uint32_t load_stride = head_dim + pack_size;
+#else
+  constexpr uint32_t load_stride = head_dim;
+#endif
+  __shared__ T shared_load[CTA_SIZE][load_stride];
   __shared__ T shared_store[head_dim][CTA_SIZE];
 
   // 0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15
@@ -368,7 +377,7 @@ __global__ void MeanScaleKernel(T *__restrict__ input, int8_t *__restrict__ outp
 
   float block_max_val = vllm::blockReduceMax(max_val);
   float block_min_val = vllm::blockReduceMin(min_val);
-  float block_sum_val;
+  float block_sum_val = 0.0f;
 
   if constexpr (sub_mean)
   {
@@ -395,7 +404,7 @@ __global__ void MeanScaleKernel(T *__restrict__ input, int8_t *__restrict__ outp
   __syncthreads();
 
   float mean_val = s_mean_val;
-  float recp_scale = scale_max / s_amax_val;
+  float recp_scale = s_amax_val == 0.0f ? 0.0f : scale_max / s_amax_val;
 
   // recalculate num_iters to cover all fp8 output tokens to prevent nan in random initialization
   uint32_t padded_num_tokens = (num_tokens + pad_size - 1) / pad_size * pad_size;
@@ -434,11 +443,10 @@ void quant_per_block_int8_cuda(
                 int tensor_layout)
 {
   CHECK_CUDA(input);
-  CHECK_CUDA(output);
-  CHECK_CUDA(scale);
-
   const at::cuda::OptionalCUDAGuard device_guard(at::device_of(input));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  CHECK_CUDA(output);
+  CHECK_CUDA(scale);
   
   CHECK_DTYPE(output, torch::kInt8);
   CHECK_DTYPE(scale, torch::kFloat);
@@ -519,11 +527,10 @@ void quant_per_block_int8_cuda(
                 int tensor_layout)
 {
   CHECK_CUDA(input);
-  CHECK_CUDA(output);
-  CHECK_CUDA(scale);
-
   const at::cuda::OptionalCUDAGuard device_guard(at::device_of(input));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  CHECK_CUDA(output);
+  CHECK_CUDA(scale);
   
   CHECK_DTYPE(output, torch::kInt8);
   CHECK_DTYPE(scale, torch::kFloat);
@@ -605,12 +612,11 @@ void quant_per_block_int8_fuse_sub_mean_cuda(
                 int tensor_layout)
 {
   CHECK_CUDA(input);
+  const at::cuda::OptionalCUDAGuard device_guard(at::device_of(input));
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   CHECK_CUDA(mean);
   CHECK_CUDA(output);
   CHECK_CUDA(scale);
-
-  const at::cuda::OptionalCUDAGuard device_guard(at::device_of(input));
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   
   CHECK_DTYPE(output, torch::kInt8);
   CHECK_DTYPE(scale, torch::kFloat);
@@ -699,11 +705,10 @@ void quant_per_warp_int8_cuda(
                 int tensor_layout)
 {
   CHECK_CUDA(input);
-  CHECK_CUDA(output);
-  CHECK_CUDA(scale);
-
   const at::cuda::OptionalCUDAGuard device_guard(at::device_of(input));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  CHECK_CUDA(output);
+  CHECK_CUDA(scale);
   
   CHECK_DTYPE(output, torch::kInt8);
   CHECK_DTYPE(scale, torch::kFloat);
@@ -785,11 +790,10 @@ void sub_mean_cuda(
                 int tensor_layout)
 {
   CHECK_CUDA(input);
-  CHECK_CUDA(mean);
-  CHECK_CUDA(output);
-
   const at::cuda::OptionalCUDAGuard device_guard(at::device_of(input));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  CHECK_CUDA(mean);
+  CHECK_CUDA(output);
   
   CHECK_LASTDIM_CONTIGUOUS(input);
   CHECK_CONTIGUOUS(mean);
@@ -867,10 +871,9 @@ void transpose_pad_permute_cuda(
                 int tensor_layout)
 {
   CHECK_CUDA(input);
-  CHECK_CUDA(output);
-
   const at::cuda::OptionalCUDAGuard device_guard(at::device_of(input));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  CHECK_CUDA(output);
 
   CHECK_LASTDIM_CONTIGUOUS(input);
   CHECK_CONTIGUOUS(output);
@@ -948,11 +951,10 @@ void scale_fuse_quant_cuda(
                 int tensor_layout)
 {
   CHECK_CUDA(input);
-  CHECK_CUDA(output);
-  CHECK_CUDA(scale);
-
   const at::cuda::OptionalCUDAGuard device_guard(at::device_of(input));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  CHECK_CUDA(output);
+  CHECK_CUDA(scale);
 
   // CHECK_DTYPE(output, torch::kInt8);
   CHECK_DTYPE(scale, torch::kFloat);
@@ -1029,12 +1031,11 @@ void mean_scale_fuse_quant_cuda(
                 int tensor_layout)
 {
   CHECK_CUDA(input);
+  const at::cuda::OptionalCUDAGuard device_guard(at::device_of(input));
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   CHECK_CUDA(output);
   CHECK_CUDA(mean);
   CHECK_CUDA(scale);
-
-  const at::cuda::OptionalCUDAGuard device_guard(at::device_of(input));
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
   // CHECK_DTYPE(output, torch::kInt8);
   CHECK_DTYPE(mean, torch::kFloat);

@@ -103,7 +103,7 @@ struct CollectiveEpilogueFwd{
     /// Issue Tma Descriptor Prefetch -- ideally from a single thread for best performance
     CUTLASS_DEVICE
     static void prefetch_tma_descriptors(Params const& epilogue_params) {
-        cute::prefetch_tma_descriptor(epilogue_params.tma_store_O.get_tma_descriptor());
+        flash::prefetch_attention_descriptor(epilogue_params.tma_store_O.get_tma_descriptor());
     }
 
     template <typename SharedStorage, typename FrgTensorO, typename TiledMma>
