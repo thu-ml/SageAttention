@@ -26,6 +26,7 @@
 #include <cuda_bf16.h>
 #endif
 
+#include <cute/arch/copy_sm90_desc.hpp>
 #include <cute/tensor.hpp>
 
 #include <cutlass/array.h>
@@ -36,6 +37,14 @@
 namespace flash {
 
 using namespace cute;
+
+CUTLASS_DEVICE void prefetch_attention_descriptor(cute::TmaDescriptor const* desc) {
+#if defined(_MSC_VER)
+    // Windows stages the maps in global memory. Acquire each map before prefetch.
+    cute::tma_descriptor_fence_acquire(desc);
+#endif
+    cute::prefetch_tma_descriptor(desc);
+}
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 

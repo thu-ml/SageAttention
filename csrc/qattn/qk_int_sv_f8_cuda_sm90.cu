@@ -18,7 +18,10 @@
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
+#include <c10/cuda/CUDAException.h>
 #include <torch/types.h>
+#include <cstdint>
+#include <cstring>
 
 #include "../wgmma.cuh"
 #include "../math.cuh"
@@ -129,6 +132,33 @@ struct alignas(128) DeviceTensorMaps {
   CUtensorMap v;
 };
 
+namespace {
+// MSVC cannot pass the over-aligned CUtensorMaps by value. CUDA Graph capture
+// can retain these same bytes as an ordinary 16-byte-aligned launch argument.
+struct TensorMapWords {
+  uint4 words[sizeof(DeviceTensorMaps) / sizeof(uint4)];
+};
+static_assert(sizeof(TensorMapWords) == sizeof(DeviceTensorMaps));
+
+__global__ void stage_tensor_map_words(uint4* dst, const __grid_constant__ TensorMapWords src) {
+  dst[threadIdx.x] = src.words[threadIdx.x];
+  asm volatile("fence.proxy.tensormap::generic.release.gpu;" ::: "memory");
+}
+
+at::Tensor stage_tensor_maps(const DeviceTensorMaps& maps, const at::TensorOptions& options, cudaStream_t stream) {
+  TensorMapWords words;
+  std::memcpy(&words, &maps, sizeof(maps));
+  constexpr int64_t alignment = alignof(DeviceTensorMaps);
+  auto storage = at::empty({int64_t(sizeof(maps)) + alignment - 1}, options.dtype(at::kByte));
+  const auto offset = -reinterpret_cast<std::uintptr_t>(storage.data_ptr()) % alignment;
+  auto aligned = storage.narrow(0, offset, sizeof(maps));
+  stage_tensor_map_words<<<1, sizeof(words) / sizeof(uint4), 0, stream>>>(
+      static_cast<uint4*>(aligned.data_ptr()), words);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return aligned;
+}
+}  // namespace
+
 template<uint32_t CTA_Q, uint32_t CTA_K, uint32_t NUM_THREADS, uint32_t head_dim, QuantGranularity Q_GRAN, QuantGranularity K_GRAN, typename DTypeOut, MaskMode mask_mode = MaskMode::kNone, bool return_lse = false, bool fuse_v_scale=false>
 __global__ void qk_int8_sv_f8_attn_kernel(const DeviceTensorMaps* __restrict__ tma_maps,
                                         float *__restrict__ Q_scale, float *__restrict__ K_scale, float *__restrict__ V_scale,
@@ -234,6 +264,10 @@ __global__ void qk_int8_sv_f8_attn_kernel(const DeviceTensorMaps* __restrict__ t
   __shared__ __align__(8) uint64_t barrier_V;
 
   if (threadIdx.x == 0) {
+    // TMA uses a separate proxy. Acquire the three staged maps in each CTA.
+    asm volatile("fence.proxy.tensormap::generic.acquire.gpu [%0], 128;" :: "l"(tensorMapQ) : "memory");
+    asm volatile("fence.proxy.tensormap::generic.acquire.gpu [%0], 128;" :: "l"(tensorMapK) : "memory");
+    asm volatile("fence.proxy.tensormap::generic.acquire.gpu [%0], 128;" :: "l"(tensorMapV) : "memory");
     init_barrier(&barrier_Q, 1);
     init_barrier(&barrier_K, 1);
     init_barrier(&barrier_V, 1);
@@ -749,17 +783,7 @@ torch::Tensor qk_int8_sv_f8_accum_f32_attn_inst_buf(
             CUtensorMap tma_map_K = create_tensor_map_4D<CTA_K, HEAD_DIM>(reinterpret_cast<int8_t*>(key.data_ptr()), batch_size, num_kv_heads, kv_len, HEAD_DIM, stride_bz_k, stride_h_k, stride_seq_k);
             CUtensorMap tma_map_V = create_tensor_map_4D<HEAD_DIM, CTA_K>(reinterpret_cast<int8_t*>(value.data_ptr()), batch_size, num_kv_heads, HEAD_DIM, value.size(3), stride_bz_v, stride_h_v, stride_d_v);
 
-            DeviceTensorMaps h_pack;
-            h_pack.q = tma_map_Q;
-            h_pack.k = tma_map_K;
-            h_pack.v = tma_map_V;
-
-            DeviceTensorMaps* d_pack = nullptr;
-            cudaError_t err = cudaMalloc(&d_pack, sizeof(DeviceTensorMaps));
-            TORCH_CHECK(err == cudaSuccess, "cudaMalloc failed for DeviceTensorMaps");
-
-            err = cudaMemcpy(d_pack, &h_pack, sizeof(DeviceTensorMaps), cudaMemcpyHostToDevice);
-            TORCH_CHECK(err == cudaSuccess, "cudaMemcpy failed for DeviceTensorMaps");
+            auto maps = stage_tensor_maps({tma_map_Q, tma_map_K, tma_map_V}, query.options(), stream);
 
             auto* kernel = qk_int8_sv_f8_attn_kernel<CTA_Q, CTA_K, NUM_THREADS, HEAD_DIM, static_cast<QuantGranularity>(QK_QUANT_GRAN), static_cast<QuantGranularity>(QK_QUANT_GRAN), DTypeOut, mask_mode, RETURN_LSE, false>;
             size_t sMemSize = CTA_Q * HEAD_DIM * sizeof(int8_t) + CTA_K * HEAD_DIM * sizeof(int8_t) + CTA_K * HEAD_DIM * sizeof(int8_t);
@@ -769,7 +793,7 @@ torch::Tensor qk_int8_sv_f8_accum_f32_attn_inst_buf(
             
             dim3 grid(div_ceil(qo_len, CTA_Q), num_qo_heads, batch_size);
             kernel<<<grid, NUM_THREADS, sMemSize, stream>>>(
-              d_pack,
+              static_cast<const DeviceTensorMaps*>(maps.data_ptr()),
               reinterpret_cast<float*>(query_scale.data_ptr()),
               reinterpret_cast<float*>(key_scale.data_ptr()),
               nullptr,
@@ -778,7 +802,7 @@ torch::Tensor qk_int8_sv_f8_accum_f32_attn_inst_buf(
               stride_bz_o, stride_h_o, stride_seq_o,
               qo_len, kv_len, num_kv_groups, sm_scale);
 
-            cudaFree(d_pack);
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
           });
         });
       });
@@ -942,17 +966,7 @@ torch::Tensor qk_int8_sv_f8_accum_f32_fuse_v_scale_attn_inst_buf(
             CUtensorMap tma_map_K = create_tensor_map_4D<CTA_K, HEAD_DIM>(reinterpret_cast<int8_t*>(key.data_ptr()), batch_size, num_kv_heads, kv_len, HEAD_DIM, stride_bz_k, stride_h_k, stride_seq_k);
             CUtensorMap tma_map_V = create_tensor_map_4D<HEAD_DIM, CTA_K>(reinterpret_cast<int8_t*>(value.data_ptr()), batch_size, num_kv_heads, HEAD_DIM, value.size(3), stride_bz_v, stride_h_v, stride_d_v);
 
-            DeviceTensorMaps h_pack;
-            h_pack.q = tma_map_Q;
-            h_pack.k = tma_map_K;
-            h_pack.v = tma_map_V;
-
-            DeviceTensorMaps* d_pack = nullptr;
-            cudaError_t err = cudaMalloc(&d_pack, sizeof(DeviceTensorMaps));
-            TORCH_CHECK(err == cudaSuccess, "cudaMalloc failed for DeviceTensorMaps");
-
-            err = cudaMemcpy(d_pack, &h_pack, sizeof(DeviceTensorMaps), cudaMemcpyHostToDevice);
-            TORCH_CHECK(err == cudaSuccess, "cudaMemcpy failed for DeviceTensorMaps");
+            auto maps = stage_tensor_maps({tma_map_Q, tma_map_K, tma_map_V}, query.options(), stream);
 
             auto* kernel = qk_int8_sv_f8_attn_kernel<CTA_Q, CTA_K, NUM_THREADS, HEAD_DIM,  static_cast<QuantGranularity>(QK_QUANT_GRAN), static_cast<QuantGranularity>(QK_QUANT_GRAN), DTypeOut, mask_mode, RETURN_LSE, true>;
             size_t sMemSize = CTA_Q * HEAD_DIM * sizeof(int8_t) + CTA_K * HEAD_DIM * sizeof(int8_t) + CTA_K * HEAD_DIM * sizeof(int8_t);
@@ -962,7 +976,7 @@ torch::Tensor qk_int8_sv_f8_accum_f32_fuse_v_scale_attn_inst_buf(
             
             dim3 grid(div_ceil(qo_len, CTA_Q), num_qo_heads, batch_size);
             kernel<<<grid, NUM_THREADS, sMemSize, stream>>>(
-              d_pack,
+              static_cast<const DeviceTensorMaps*>(maps.data_ptr()),
               reinterpret_cast<float*>(query_scale.data_ptr()),
               reinterpret_cast<float*>(key_scale.data_ptr()),
               reinterpret_cast<float*>(value_scale.data_ptr()),
@@ -971,7 +985,7 @@ torch::Tensor qk_int8_sv_f8_accum_f32_fuse_v_scale_attn_inst_buf(
               stride_bz_o, stride_h_o, stride_seq_o,
               qo_len, kv_len, num_kv_groups, sm_scale);
 
-            cudaFree(d_pack);
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
           });
         });
       });

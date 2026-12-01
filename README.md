@@ -1,6 +1,6 @@
 # SageAttention for Windows
 
-This fork began as a small set of Windows build and packaging patches for [SageAttention](https://github.com/thu-ml/SageAttention). We kept the patch set minimal while following upstream. Upstream `main` has stayed at its [January 17, 2026 commit](https://github.com/thu-ml/SageAttention/commit/d1a57a546c3d395b1ffcbeecc66d81db76f3b4b5) through November 23, 2026. With kernel fixes still pending and new Windows CUDA and PyTorch builds to support, we now maintain SageAttention 2.2 and SageAttention 3 in this fork.
+This fork began as a small set of Windows build and packaging patches for SageAttention. During the long gap between upstream updates in January and November 2026, we took on kernel fixes and support for new Windows CUDA and PyTorch builds. We maintain SageAttention 2.2 and SageAttention 3 here and have merged upstream through `cd00653`. [Upstream SageAttention](https://github.com/thu-ml/SageAttention/commit/cd00653e84f8ad2e456c71d8ce1a915b13a960f3)
 
 ## Fixes brought over from upstream
 
@@ -34,7 +34,7 @@ The SageAttention 2.2 wheels cover Ampere, Ada, Hopper, and Blackwell where the 
 
 The 20261123 release was built from `52c3115`. The attention benchmarks below use local `+cu130torch2121.tune2` wheels with the three-candidate V quantizer, shape routing, and SM120 kernel updates. [20261123 wheels](https://github.com/mengqin/SageAttention/releases/tag/20261123)
 
-Install the selected wheel with `python -m pip install <wheel-file.whl>` in the environment that runs your application. The [SageAttention 3 README](sageattention3_blackwell/README.md) and [upstream documentation](https://github.com/thu-ml/SageAttention/tree/d1a57a546c3d395b1ffcbeecc66d81db76f3b4b5#installation) cover source builds and additional API options.
+Install the selected wheel with `python -m pip install <wheel-file.whl>` in the environment that runs your application. The [SageAttention 3 README](sageattention3_blackwell/README.md) and [upstream documentation](https://github.com/thu-ml/SageAttention/tree/cd00653e84f8ad2e456c71d8ce1a915b13a960f3#installation) cover source builds and additional API options.
 
 ```python
 from sageattention import sageattn
@@ -123,7 +123,7 @@ We thank [woct0rdho](https://github.com/woct0rdho/SageAttention) and [pamparamm]
 
 ## Original SageAttention README
 
-[Upstream `d1a57a5`](https://github.com/thu-ml/SageAttention/blob/d1a57a546c3d395b1ffcbeecc66d81db76f3b4b5/README.md)
+[Upstream `cd00653`](https://github.com/thu-ml/SageAttention/blob/cd00653e84f8ad2e456c71d8ce1a915b13a960f3/README.md)
 
 # SageAttention
 <!-- We are continuously updating more features. You could **Star** and **Watch** our repository to stay updated.
@@ -222,6 +222,7 @@ python setup.py install
 To benchmark the speed against FlashAttention3, please compile FlashAttention3 from source:
 ```
 git clone https://github.com/Dao-AILab/flash-attention.git --recursive
+cd flash-attention
 git checkout b7d29fb3b79f0b78b1c369a52aaa6628dabfb0d7 # 2.7.2 release
 cd hopper
 python setup.py install

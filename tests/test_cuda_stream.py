@@ -30,6 +30,43 @@ def test_cuda_graph_recomputes_attention_after_input_change():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("fuse_v_scale", [False, True])
+def test_sm90_tensor_maps_replay_on_current_stream(fuse_v_scale):
+    if torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip("requires the Hopper TMA attention kernel")
+    from sageattention import sm90_compile
+
+    q = torch.zeros((1, 2, 128, 64), device="cuda", dtype=torch.int8)
+    k = torch.zeros_like(q)
+    v = torch.ones((1, 2, 64, 128), device="cuda", dtype=torch.float16).to(torch.float8_e4m3fn)
+    q_scale = torch.ones(1, 2, 8, device="cuda")
+    k_scale = torch.ones(1, 2, 1, device="cuda")
+    v_scale = torch.full((1, 2, 64), 2.0, device="cuda")
+    output = torch.empty_like(q, dtype=torch.float16)
+    if fuse_v_scale:
+        op = sm90_compile.qk_int8_sv_f8_accum_f32_fuse_v_scale_attn_inst_buf
+        scales = (q_scale, k_scale, v_scale)
+    else:
+        op = sm90_compile.qk_int8_sv_f8_accum_f32_attn_inst_buf
+        scales = (q_scale, k_scale)
+
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        op(q, k, v, output, *scales, 1, 0, 2, 0.125, 0)
+    torch.cuda.current_stream().wait_stream(side)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=side):
+        op(q, k, v, output, *scales, 1, 0, 2, 0.125, 0)
+
+    for value in (-1.0, 1.0):
+        v.copy_(torch.full_like(v, value, dtype=torch.float16))
+        graph.replay()
+        expected = torch.full_like(output, value * (2 if fuse_v_scale else 1))
+        torch.testing.assert_close(output, expected, rtol=0.04, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_sm120_dispatch_preserves_smooth_k_argument():
     if torch.cuda.get_device_capability() != (12, 0):
         pytest.skip("exercises the SM120 FP8 dispatch")

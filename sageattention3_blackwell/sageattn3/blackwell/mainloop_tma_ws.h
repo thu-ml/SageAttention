@@ -267,13 +267,13 @@ struct CollectiveMainloopFwd {
     /// Issue Tma Descriptor Prefetch -- ideally from a single thread for best performance
     CUTLASS_DEVICE
     static void prefetch_tma_descriptors(Params const& mainloop_params) {
-        cute::prefetch_tma_descriptor(mainloop_params.tma_load_Q.get_tma_descriptor());
-        cute::prefetch_tma_descriptor(mainloop_params.tma_load_K.get_tma_descriptor());
-        cute::prefetch_tma_descriptor(mainloop_params.tma_load_Vt.get_tma_descriptor());
-        cute::prefetch_tma_descriptor(mainloop_params.tma_load_SFQ.get_tma_descriptor());
-        cute::prefetch_tma_descriptor(mainloop_params.tma_load_SFK.get_tma_descriptor());
-        cute::prefetch_tma_descriptor(mainloop_params.tma_load_SFVt.get_tma_descriptor());
-        cute::prefetch_tma_descriptor(mainloop_params.tma_load_DS.get_tma_descriptor());
+        flash::prefetch_attention_descriptor(mainloop_params.tma_load_Q.get_tma_descriptor());
+        flash::prefetch_attention_descriptor(mainloop_params.tma_load_K.get_tma_descriptor());
+        flash::prefetch_attention_descriptor(mainloop_params.tma_load_Vt.get_tma_descriptor());
+        flash::prefetch_attention_descriptor(mainloop_params.tma_load_SFQ.get_tma_descriptor());
+        flash::prefetch_attention_descriptor(mainloop_params.tma_load_SFK.get_tma_descriptor());
+        flash::prefetch_attention_descriptor(mainloop_params.tma_load_SFVt.get_tma_descriptor());
+        flash::prefetch_attention_descriptor(mainloop_params.tma_load_DS.get_tma_descriptor());
     }
 
     CUTLASS_DEVICE

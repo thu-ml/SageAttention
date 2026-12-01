@@ -44,6 +44,7 @@ struct LaunchWords {
 template <size_t Bytes>
 __global__ void stage_attention_params(uint4* dst, const __grid_constant__ LaunchWords<Bytes> src) {
     dst[threadIdx.x] = src.words[threadIdx.x];
+    asm volatile("fence.proxy.tensormap::generic.release.gpu;" ::: "memory");
 }
 
 }  // namespace flash
