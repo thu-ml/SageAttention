@@ -38,6 +38,11 @@ def fa3(
 
     return o
 
+def _fp8_scale(x: torch.Tensor) -> torch.Tensor:
+    scale = (x.abs().max().to(torch.float32) / 448.0).unsqueeze(-1)
+    return torch.where(scale == 0, 1.0, scale)
+
+
 @torch.compiler.disable
 def fa3_fp8(
     q: torch.Tensor,
@@ -61,9 +66,9 @@ def fa3_fp8(
         k = k.transpose(1, 2)
         v = v.transpose(1, 2)
 
-    q_scale = (q.abs().max().to(torch.float32) / 448.0).unsqueeze(-1)
-    k_scale = (k.abs().max().to(torch.float32) / 448.0).unsqueeze(-1)
-    v_scale = (v.abs().max().to(torch.float32) / 448.0).unsqueeze(-1)
+    q_scale = _fp8_scale(q)
+    k_scale = _fp8_scale(k)
+    v_scale = _fp8_scale(v)
 
     q_f8 = (q / q_scale).to(torch.float8_e4m3fn)
     k_f8 = (k / k_scale).to(torch.float8_e4m3fn)
