@@ -48,16 +48,17 @@ def _attn_fwd_inner(acc, l_i, m_i, q, q_scale, qo_len, kv_len,
                 if mask_block.dtype == tl.int1:
                     qk = qk + tl.where(mask_block, 0, -1.0e6)
                 else:
-                    qk = qk + mask_block
+                    qk = qk + mask_block * 1.44269504
             else:
                 qk += tl.where(k_mask, 0, -1.0e6)
 
             m_ij = tl.maximum(m_i, tl.max(qk, 1))
-            qk = qk - m_ij[:, None]
+            m_ij_safe = tl.where(m_ij == float("-inf"), 0.0, m_ij)
+            qk = qk - m_ij_safe[:, None]
             p = tl.math.exp2(qk)
             l_ij = tl.sum(p, 1)
             
-            alpha = tl.math.exp2(m_i - m_ij)
+            alpha = tl.where(m_ij == float("-inf"), 1.0, tl.math.exp2(m_i - m_ij))
             l_i = l_i * alpha + l_ij
             
             acc = acc * alpha[:, None]
