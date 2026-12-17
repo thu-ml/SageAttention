@@ -395,7 +395,7 @@ __global__ void MeanScaleKernel(T *__restrict__ input, int8_t *__restrict__ outp
   __syncthreads();
 
   float mean_val = s_mean_val;
-  float recp_scale = scale_max / s_amax_val;
+  float recp_scale = (s_amax_val == 0.0f) ? 0.0f : (scale_max / s_amax_val);
 
   // recalculate num_iters to cover all fp8 output tokens to prevent nan in random initialization
   uint32_t padded_num_tokens = (num_tokens + pad_size - 1) / pad_size * pad_size;
