@@ -36,33 +36,37 @@ def _attn_fwd_inner(acc, l_i, m_i, q, q_scale, qo_len, kv_len,
                 if tl.max(mask_block) == 0:
                     skip = True
             else:
-                mask_block = tl.load(mask_ptrs + start_n * stride_maskn, mask=(offs_m[:, None] < qo_len) & (offs_n[None, :] < kv_len - start_n), other=-1.0e6)
+                mask_block = tl.load(mask_ptrs + start_n * stride_maskn, mask=(offs_m[:, None] < qo_len) & (offs_n[None, :] < kv_len - start_n), other=-float("inf"))
         if not skip:
             k_mask = offs_n[None, :] < (kv_len - start_n)
-            k = tl.load(K_ptrs, mask=k_mask)
+            k = tl.load(K_ptrs, mask=k_mask, other=0)
             k_scale = tl.load(K_scale_ptr)
 
             qk = tl.dot(q, k).to(tl.float32) * (q_scale * k_scale)
             
             if mask_block is not None:
                 if mask_block.dtype == tl.int1:
-                    qk = qk + tl.where(mask_block, 0, -1.0e6)
+                    qk = tl.where(mask_block, qk, -float("inf"))
                 else:
                     qk = qk + mask_block
             else:
-                qk += tl.where(k_mask, 0, -1.0e6)
+                qk = tl.where(k_mask, qk, -float("inf"))
 
             m_ij = tl.maximum(m_i, tl.max(qk, 1))
-            qk = qk - m_ij[:, None]
-            p = tl.math.exp2(qk)
+            # An empty row can share a tile with a nonempty one. Use a finite
+            # shift for both exponentials but keep the true running maximum.
+            shift = m_ij
+            if mask_block is not None:
+                shift = tl.where(m_ij == -float("inf"), 0.0, m_ij)
+            p = tl.math.exp2(qk - shift[:, None])
             l_ij = tl.sum(p, 1)
             
-            alpha = tl.math.exp2(m_i - m_ij)
+            alpha = tl.math.exp2(m_i - shift)
             l_i = l_i * alpha + l_ij
             
             acc = acc * alpha[:, None]
             
-            v = tl.load(V_ptrs, mask = offs_n[:, None] < (kv_len - start_n))
+            v = tl.load(V_ptrs, mask=offs_n[:, None] < (kv_len - start_n), other=0)
             p = p.to(tl.float16)
             
             acc += tl.dot(p, v, out_dtype=tl.float16)   
@@ -119,6 +123,9 @@ def _attn_fwd(Q, K, V, Q_scale, K_scale, Out, mask, Lse,
                                     BLOCK_M, HEAD_DIM, BLOCK_N,  
                                     4 - STAGE, offs_m, offs_n 
                                     )
+    if mask is not None:
+        # Fully masked rows have zero output and a logsumexp of -inf.
+        l_i = tl.where(l_i == 0.0, 1.0, l_i)
     acc = acc / l_i[:, None]
     tl.store(O_block_ptr, acc.to(Out.type.element_ty), mask = (offs_m[:, None] < qo_len))
 
