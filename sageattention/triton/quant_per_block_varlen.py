@@ -75,8 +75,17 @@ def per_block_int8(q, k, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
     cu_seqlens_q_scale = torch.nn.functional.pad(torch.cumsum(q_scale_len, dim=0), (1, 0), value=0)
     cu_seqlens_k_scale = torch.nn.functional.pad(torch.cumsum(k_scale_len, dim=0), (1, 0), value=0)
 
-    q_scale = torch.empty((cu_seqlens_q_scale[-1], h_qo), device=q.device, dtype=torch.float32)
-    k_scale = torch.empty((cu_seqlens_k_scale[-1], h_kv), device=k.device, dtype=torch.float32)
+    if torch.cuda.is_current_stream_capturing():
+        # Reading the last CUDA offset would synchronize during capture. Each
+        # sequence adds at most block_size - 1 padding tokens, even on replay.
+        q_blocks = (q.shape[0] + b * (BLKQ - 1)) // BLKQ
+        k_blocks = (k.shape[0] + b * (BLKK - 1)) // BLKK
+    else:
+        q_blocks = cu_seqlens_q_scale[-1]
+        k_blocks = cu_seqlens_k_scale[-1]
+
+    q_scale = torch.empty((q_blocks, h_qo), device=q.device, dtype=torch.float32)
+    k_scale = torch.empty((k_blocks, h_kv), device=k.device, dtype=torch.float32)
 
     if sm_scale is None:
         sm_scale = head_dim**-0.5
