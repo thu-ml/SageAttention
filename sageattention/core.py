@@ -150,6 +150,9 @@ def sageattn(
     if arch == "sm80":
         return sageattn_qk_int8_pv_fp16_cuda(q, k, v, tensor_layout=tensor_layout, is_causal=is_causal, sm_scale=sm_scale, return_lse=return_lse, smooth_k=smooth_k, pv_accum_dtype="fp32")
     elif arch == "sm86":
+        seq_dim = 1 if tensor_layout == "NHD" else 2
+        if q.size(-1) <= 128 and q.size(seq_dim) >= 64 and k.size(seq_dim) >= 64:
+            return sageattn_qk_int8_pv_fp16_cuda(q, k, v, tensor_layout=tensor_layout, is_causal=is_causal, sm_scale=sm_scale, return_lse=return_lse, smooth_k=smooth_k, pv_accum_dtype="fp32")
         return sageattn_qk_int8_pv_fp16_triton(q, k, v, tensor_layout=tensor_layout, is_causal=is_causal, sm_scale=sm_scale, return_lse=return_lse, smooth_k=smooth_k)
     elif arch == "sm89":
         return sageattn_qk_int8_pv_fp8_cuda(q, k, v, tensor_layout=tensor_layout, is_causal=is_causal, sm_scale=sm_scale, return_lse=return_lse, smooth_k=smooth_k, pv_accum_dtype="fp32+fp16")
