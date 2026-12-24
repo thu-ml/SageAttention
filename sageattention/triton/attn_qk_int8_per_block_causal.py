@@ -33,7 +33,8 @@ def _attn_fwd_inner(acc, l_i, m_i, q, q_scale, kv_len,
         K_scale_ptr += lo // BLOCK_N
         K_ptrs += stride_kn * lo
         V_ptrs += stride_vn * lo
-    for start_n in range(lo, hi, BLOCK_N):
+    # The final query tile can extend past the last allocated key scale.
+    for start_n in range(lo, tl.minimum(hi, kv_len), BLOCK_N):
         start_n = tl.multiple_of(start_n, BLOCK_N)
         k_mask = offs_n[None, :] < (kv_len - start_n)   
         k = tl.load(K_ptrs, mask = k_mask)
@@ -43,7 +44,7 @@ def _attn_fwd_inner(acc, l_i, m_i, q, q_scale, kv_len,
         mask = k_mask
         if STAGE == 2:
             mask &= offs_m[:, None] >= (start_n + offs_n[None, :])
-        qk += tl.where(mask, 0, float('-inf'))
+        qk = tl.where(mask, qk, float('-inf'))
         m_ij = tl.maximum(m_i, tl.max(qk, 1))
         qk -= m_ij[:, None]
         
